@@ -1,11 +1,13 @@
 com/fleetledger/service/RazorpayWebhookService.class
 com/fleetledger/repository/TripRepository.class
 com/fleetledger/service/OcrExtractionService.class
+com/fleetledger/controller/DriverLocationController.class
 com/fleetledger/config/GlobalExceptionHandler.class
 com/fleetledger/model/OwnerSubscription$OwnerSubscriptionBuilder.class
 com/fleetledger/service/RealtimeEventService.class
 com/fleetledger/model/AntiTheftSettings$AntiTheftSettingsBuilder.class
 com/fleetledger/model/User$UserBuilder.class
+com/fleetledger/service/OcrExtractionService$1.class
 com/fleetledger/repository/AntiTheftSettingsRepository.class
 com/fleetledger/model/Trip.class
 com/fleetledger/model/Coupon.class
@@ -22,6 +24,7 @@ com/fleetledger/controller/MediaController.class
 com/fleetledger/controller/SuperAdminController$GrantSubscriptionRequest.class
 com/fleetledger/service/RegionalTextNormalizer.class
 com/fleetledger/model/SubscriptionPlan.class
+com/fleetledger/service/OcrExtractionService$SidecarResponse.class
 com/fleetledger/model/Coupon$CouponBuilder.class
 com/fleetledger/controller/AuthController$RegisterRequest.class
 com/fleetledger/repository/CouponRepository.class
@@ -43,8 +46,11 @@ com/fleetledger/controller/PaymentWebhookController.class
 com/fleetledger/repository/OwnerSubscriptionRepository.class
 com/fleetledger/repository/VehicleRepository.class
 com/fleetledger/model/IndianLanguage.class
+com/fleetledger/service/LiveTrackingService.class
 com/fleetledger/model/AntiTheftSettings.class
+com/fleetledger/service/OcrExtractionService$OcrLine.class
 com/fleetledger/model/Trip$TripBuilder.class
+com/fleetledger/model/LocationPingRequest.class
 com/fleetledger/model/SubscriptionPlan$SubscriptionPlanBuilder.class
 com/fleetledger/config/DataInitializer.class
 com/fleetledger/model/SubscriptionStatus.class
