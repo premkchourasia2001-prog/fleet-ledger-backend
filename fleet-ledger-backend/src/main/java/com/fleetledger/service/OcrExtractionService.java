@@ -74,6 +74,22 @@ public class OcrExtractionService {
     }
 
     private String resolveAvailableLanguageSpec(IndianLanguage language) {
+    Path engFile = Path.of(datapath, "eng.traineddata");
+    if (!Files.exists(engFile)) {
+        throw new IllegalStateException("Missing required eng.traineddata in " + datapath);
+    }
+    if (language == null || language == IndianLanguage.ENGLISH) {
+        return "eng";
+    }
+    Path regionalFile = Path.of(datapath, language.getTesseractCode() + ".traineddata");
+    if (Files.exists(regionalFile)) {
+        return RegionalTextNormalizer.buildTesseractLangSpec(language);
+    }
+    log.warn("Missing {}.traineddata in {}; falling back to eng", language.getTesseractCode(), datapath);
+    return "eng";
+    }
+
+    private String resolveAvailableLanguageSpec(IndianLanguage language) {
         if (language == null || language == IndianLanguage.ENGLISH) {
             return "eng";
         }
