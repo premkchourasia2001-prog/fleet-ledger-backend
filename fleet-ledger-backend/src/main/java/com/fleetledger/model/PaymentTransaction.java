@@ -31,6 +31,17 @@ public class PaymentTransaction {
     @Column(length = 40)
     private String couponCode;
 
+     @Column(name = "public_id", unique = true, nullable = false, updatable = false, length = 32)
+    private String publicId;
+
+    @PrePersist
+    protected void assignPublicId() {
+    if (this.publicId == null || this.publicId.isBlank()) {
+        this.publicId = com.fleetledger.util.PublicIdGenerator.generate("PAY"); // change prefix per entity
+    }
+    }
+
+
     @Column(nullable = false, precision = 10, scale = 2)
     private BigDecimal amountInr;
 

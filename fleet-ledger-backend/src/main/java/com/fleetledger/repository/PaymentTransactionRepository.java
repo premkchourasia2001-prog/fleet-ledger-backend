@@ -8,6 +8,10 @@ import java.util.Optional;
 
 public interface PaymentTransactionRepository extends JpaRepository<PaymentTransaction, Long> {
     Optional<PaymentTransaction> findByGatewayOrderId(String gatewayOrderId);
+
     Optional<PaymentTransaction> findByGatewayPaymentId(String gatewayPaymentId);
+
+    Optional<PaymentTransaction> findFirstByGatewayPaymentIdOrderByCreatedAtDesc(String gatewayPaymentId);
+
     List<PaymentTransaction> findAllByOwnerIdOrderByCreatedAtDesc(Long ownerId);
 }
