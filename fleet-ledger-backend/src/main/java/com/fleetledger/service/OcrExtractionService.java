@@ -5,6 +5,9 @@ import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ByteArrayResource;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
@@ -15,6 +18,7 @@ import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.*;
 import java.util.regex.Matcher;
@@ -40,13 +44,16 @@ public class OcrExtractionService {
             "(?i)(?:₹|rs\\.?|inr)\\s*(\\d{1,6}(?:,\\d{3})*(?:\\.\\d{1,2})?)|(\\d{1,6}(?:,\\d{3})*(?:\\.\\d{1,2})?)\\s*(?:₹|rs\\.?|inr)"
     );
     private static final Pattern FARE_LABELED = Pattern.compile(
-            "(?i)\\bfare(?:\\s*\\([^)]*\\))?\\s*[:\\s]+(?:₹|rs\\.?|inr)?\\s*(\\d{1,6}(?:,\\d{3})*(?:\\.\\d{1,2})?)"
+            "(?i)\\b(?:fare|fee|toll\\s*fee)(?:\\s*\\([^)]*\\))?\\s*[:\\-]?\\s*(?:₹|rs\\.?|inr)?\\s*(\\d{1,6}(?:,\\d{3})*(?:\\.\\d{1,2})?)"
     );
     private static final Pattern PENALTY_LABELED = Pattern.compile(
-            "(?i)penalty\\s*(?:fare)?\\s*[:\\s]+(?:₹|rs\\.?|inr)?\\s*(\\d{1,6}(?:,\\d{3})*(?:\\.\\d{1,2})?)"
+            "(?i)penalty\\s*(?:fare)?\\s*[:\\-]?\\s*(?:₹|rs\\.?|inr)?\\s*(\\d{1,6}(?:,\\d{3})*(?:\\.\\d{1,2})?)"
     );
     private static final Pattern TOTAL_LABELED = Pattern.compile(
-            "(?i)(?:total\\s*amount(?:\\s*paid)?|grand\\s*total|net\\s*amount|amount\\s*paid)[:\\s]*(?:₹|rs\\.?|inr)?\\s*(\\d{1,6}(?:,\\d{3})*(?:\\.\\d{1,2})?)"
+            "(?i)(?:total\\s*amount(?:\\s*paid)?|grand\\s*total|net\\s*amount|amount\\s*paid)\\s*[:\\-]?\\s*(?:₹|rs\\.?|inr)?\\s*(\\d{1,6}(?:,\\d{3})*(?:\\.\\d{1,2})?)"
+    );
+    private static final Pattern ODOMETER_LABELED = Pattern.compile(
+            "(?i)\\b(?:odometer|odo|reading|km\\s*reading|meter\\s*reading)\\b[^\\d]{0,12}(\\d{3,7})\\s*(?:km)?\\b"
     );
     private static final Pattern PHONE_10 = Pattern.compile("\\b[6-9]\\d{9}\\b");
 
@@ -58,75 +65,123 @@ public class OcrExtractionService {
             @Value("${app.ocr.timeout-seconds:60}") int timeoutSeconds) {
         this.resolvedServiceUrl = resolveServiceUrl(configuredUrl);
         int effectiveTimeout = Math.max(timeoutSeconds, 5);
+
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
         factory.setConnectTimeout(Duration.ofSeconds(10));
         factory.setReadTimeout(Duration.ofSeconds(effectiveTimeout));
+        factory.setChunkSize(0);
+
         this.restClient = RestClient.builder()
                 .baseUrl(this.resolvedServiceUrl)
                 .requestFactory(factory)
+                .defaultStatusHandler(HttpStatusCode::isError, (req, res) -> {
+                    String errBody = "";
+                    try {
+                        errBody = new String(res.getBody().readAllBytes(), StandardCharsets.UTF_8);
+                    } catch (IOException ignored) {
+                    }
+                    throw new OcrSidecarException(
+                            "OCR sidecar returned HTTP " + res.getStatusCode().value() + ": " + errBody
+                    );
+                })
                 .build();
+
         log.info("OcrExtractionService initialized with sidecar URL: {} (timeout={}s)",
                 this.resolvedServiceUrl, effectiveTimeout);
     }
 
     public OcrResult processReceipt(MultipartFile file, IndianLanguage language) {
+        if (file == null || file.isEmpty()) {
+            throw new IllegalArgumentException("Uploaded receipt file is empty");
+        }
+
         try {
-            ByteArrayResource resource = new ByteArrayResource(file.getBytes()) {
+            byte[] bytes = file.getBytes();
+            String filename = (file.getOriginalFilename() != null && !file.getOriginalFilename().isBlank())
+                    ? file.getOriginalFilename()
+                    : "receipt.png";
+
+            MediaType partMediaType = MediaType.APPLICATION_OCTET_STREAM;
+            if (file.getContentType() != null && !file.getContentType().isBlank()) {
+                try {
+                    partMediaType = MediaType.parseMediaType(file.getContentType());
+                } catch (IllegalArgumentException ignored) {
+                }
+            }
+
+            ByteArrayResource resource = new ByteArrayResource(bytes) {
                 @Override
                 public String getFilename() {
-                    return file.getOriginalFilename() != null ? file.getOriginalFilename() : "receipt.jpg";
+                    return filename;
                 }
             };
 
+            HttpHeaders fileHeaders = new HttpHeaders();
+            fileHeaders.setContentType(partMediaType);
+            fileHeaders.setContentDispositionFormData("file", filename);
+            HttpEntity<ByteArrayResource> filePart = new HttpEntity<>(resource, fileHeaders);
+
             MultiValueMap<String, Object> body = new LinkedMultiValueMap<>();
-            body.add("file", resource);
+            body.add("file", filePart);
+            if (language != null) {
+                body.add("language", language.name());
+            }
 
             SidecarResponse response = restClient.post()
                     .uri("/ocr")
-                    .contentType(MediaType.MULTIPART_FORM_DATA)
                     .body(body)
                     .retrieve()
                     .body(SidecarResponse.class);
 
             return parseResponse(response, language);
         } catch (IOException e) {
-            throw new RuntimeException("Failed to read uploaded receipt file", e);
-        } catch (Exception e) {
-            log.error("OCR sidecar request failed against {}", resolvedServiceUrl, e);
-            throw new RuntimeException("OCR extraction failed: " + e.getMessage(), e);
+            throw new OcrSidecarException("Failed to read uploaded receipt file", e);
+        } catch (RuntimeException e) {
+            log.error("OCR sidecar request failed against {} ({})",
+                    resolvedServiceUrl, e.getClass().getSimpleName(), e);
+            throw e;
         }
     }
 
     private OcrResult parseResponse(SidecarResponse resp, IndianLanguage language) {
         OcrResult out = new OcrResult();
         out.setLanguageSpecUsed(language != null ? language.name() : "AUTO");
+        out.setNeedsManualReview(true);
+
         if (resp == null || resp.getLines() == null || resp.getLines().isEmpty()) {
             out.setConfidence("LOW");
-            out.setNeedsManualReview(true);
-            out.setRawText(resp != null && resp.getRawText() != null ? normalizePunctuation(resp.getRawText()) : "");
+            String fallbackRaw = (resp != null && resp.getRawText() != null)
+                    ? normalizePunctuation(resp.getRawText()).trim()
+                    : "";
+            out.setRawText(fallbackRaw);
+            if (!fallbackRaw.isBlank()) {
+                applyFallbackTextExtraction(out, fallbackRaw);
+            }
             return out;
         }
 
         List<OcrLine> lines = resp.getLines();
-        double avgScore = lines.stream().mapToDouble(OcrLine::getScore).average().orElse(0.0);
+        double avgScore = lines.stream()
+                .mapToDouble(l -> clampScore(l.getScore()))
+                .average()
+                .orElse(0.0);
 
         BigDecimal total = null;
         BigDecimal fee = null;
         BigDecimal penalty = null;
-        BigDecimal lastCurrencyNearTotal = null;
         StringBuilder rawBuilder = new StringBuilder();
 
-        for (int i = 0; i < lines.size(); i++) {
-            OcrLine line = lines.get(i);
+        for (OcrLine line : lines) {
             String rawLine = line.getText() != null ? line.getText().trim() : "";
             if (rawLine.isEmpty()) continue;
 
-            String norm = normalizeOcrLine(RegionalTextNormalizer.normalizeDigitsAcrossIndianScripts(rawLine));
+            String norm = normalizeOcrLine(safeNormalizeDigits(rawLine));
             rawBuilder.append(norm).append('\n');
             String lower = norm.toLowerCase(Locale.ROOT);
 
             boolean contact = lower.contains("mobile") || lower.contains("helpline")
-                    || lower.contains("ambulance") || lower.contains("patrol");
+                    || lower.contains("ambulance") || lower.contains("patrol")
+                    || PHONE_10.matcher(norm.replaceAll("\\s+", "")).find();
 
             if (!contact && out.getTransactionId() == null && ID_LABEL.matcher(norm).find()) {
                 out.setTransactionId(findIdOnBand(lines, line));
@@ -136,6 +191,13 @@ public class OcrExtractionService {
                 Matcher vm = VEHICLE_PLATE.matcher(norm.toUpperCase(Locale.ROOT));
                 if (vm.find()) {
                     out.setVehicleNumber(vm.group(1).replaceAll("\\s+", ""));
+                }
+            }
+
+            if (out.getExtractedOdometer() == null) {
+                Matcher om = ODOMETER_LABELED.matcher(norm);
+                if (om.find()) {
+                    out.setExtractedOdometer(Long.parseLong(om.group(1)));
                 }
             }
 
@@ -149,7 +211,9 @@ public class OcrExtractionService {
                 }
             }
 
-            if (!contact && !lower.contains("ticket")) {
+            boolean overloadLine = lower.contains("overload") || lower.contains("overloaded");
+            boolean weightLine = lower.contains("weight") || lower.contains("kg");
+            if (!contact && !lower.contains("ticket") && !overloadLine && !weightLine) {
                 BigDecimal fareMatch = extractDecimal(FARE_LABELED, norm);
                 if (fareMatch != null && fee == null) {
                     fee = fareMatch;
@@ -167,42 +231,28 @@ public class OcrExtractionService {
 
                 BigDecimal amt = extractAmountFromLineOrBand(lines, line, norm);
                 if (amt != null) {
-                    if (lower.contains("total") || lower.contains("grand") || lower.contains("payable")) {
+                    if (lower.contains("total amount") || lower.contains("grand total") || lower.contains("payable")) {
                         total = amt;
                     } else if (lower.contains("penalty") || lower.contains("fine")) {
-                        penalty = amt;
+                        if (penalty == null) penalty = amt;
                     } else if (lower.contains("fee") || lower.contains("fare") || lower.contains("toll")) {
                         if (fee == null) fee = amt;
-                    }
-
-                    // Handle OCR line-order drift where "230Rs." appears just above "Total AmountPaid"
-                    if (i + 1 < lines.size()) {
-                        String nextLower = normalizeOcrLine(
-                                RegionalTextNormalizer.normalizeDigitsAcrossIndianScripts(
-                                        lines.get(i + 1).getText() != null ? lines.get(i + 1).getText() : ""
-                                )
-                        ).toLowerCase(Locale.ROOT);
-                        if (nextLower.contains("total amount") || nextLower.contains("grand total")) {
-                            lastCurrencyNearTotal = amt;
-                        }
                     }
                 }
             }
         }
 
         String rawText = rawBuilder.toString().trim();
+        if (rawText.isBlank() && resp.getRawText() != null) {
+            rawText = normalizePunctuation(resp.getRawText()).trim();
+        }
         out.setRawText(rawText);
 
-        // Fallback transaction ID for unlabeled numeric lines (e.g. ":25080912335917945")
         if (out.getTransactionId() == null) {
             Matcher txnFallback = STANDALONE_TXN_ID.matcher(rawText);
             if (txnFallback.find()) {
                 out.setTransactionId(txnFallback.group(1).trim());
             }
-        }
-
-        if (total == null && lastCurrencyNearTotal != null) {
-            total = lastCurrencyNearTotal;
         }
 
         out.setFareAmount(fee);
@@ -217,12 +267,34 @@ public class OcrExtractionService {
         }
 
         out.setDetectedCategory(inferCategory(out.getRawText()));
-        out.setNeedsManualReview(out.getExtractedAmount() == null || avgScore < 0.75);
+        out.setNeedsManualReview(true);
         out.setConfidence(
                 avgScore >= 0.85 && out.getExtractedAmount() != null ? "HIGH"
                         : (out.getExtractedAmount() != null ? "MEDIUM" : "LOW")
         );
         return out;
+    }
+
+    private void applyFallbackTextExtraction(OcrResult out, String rawText) {
+        Matcher vm = VEHICLE_PLATE.matcher(rawText.toUpperCase(Locale.ROOT));
+        if (vm.find()) {
+            out.setVehicleNumber(vm.group(1).replaceAll("\\s+", ""));
+        }
+        Matcher om = ODOMETER_LABELED.matcher(rawText);
+        if (om.find()) {
+            out.setExtractedOdometer(Long.parseLong(om.group(1)));
+        }
+        BigDecimal total = extractDecimal(TOTAL_LABELED, rawText);
+        if (total == null) {
+            total = extractDecimal(FARE_LABELED, rawText);
+        }
+        if (total == null) {
+            total = matchCurrency(rawText);
+        }
+        out.setExtractedAmount(total);
+        out.setDetectedCategory(inferCategory(rawText));
+        out.setConfidence(total != null ? "MEDIUM" : "LOW");
+        out.setNeedsManualReview(true);
     }
 
     private String findIdOnBand(List<OcrLine> lines, OcrLine labelLine) {
@@ -236,16 +308,11 @@ public class OcrExtractionService {
             }
         }
         for (String c : candidates) {
-            String up = normalizeOcrLine(RegionalTextNormalizer.normalizeDigitsAcrossIndianScripts(c))
-                    .toUpperCase(Locale.ROOT);
+            String up = normalizeOcrLine(safeNormalizeDigits(c)).toUpperCase(Locale.ROOT);
             Matcher m = ID_TOKEN.matcher(up);
             while (m.find()) {
-                String tok = m.group(1)
-                        .replaceAll("^[:\\-#\\s]+", "")
-                        .replace('O', '0')
-                        .replace('I', '1')
-                        .replace('L', '1');
-                if (tok.chars().filter(Character::isDigit).count() >= 5) {
+                String tok = m.group(1).replaceAll("^[:\\-#\\s]+", "");
+                if (tok.matches("\\d{5,20}") || tok.chars().filter(Character::isDigit).count() >= 5) {
                     return tok;
                 }
             }
@@ -261,16 +328,17 @@ public class OcrExtractionService {
         for (OcrLine other : lines) {
             if (other == line || other.getText() == null) continue;
             if (Math.abs(other.getY() - line.getY()) <= tol && other.getX() >= line.getX() - 10) {
-                String otherNorm = normalizeOcrLine(
-                        RegionalTextNormalizer.normalizeDigitsAcrossIndianScripts(other.getText())
-                ).trim();
-                if (otherNorm.toLowerCase(Locale.ROOT).contains("kg")) continue;
+                String otherNorm = normalizeOcrLine(safeNormalizeDigits(other.getText())).trim();
+                String otherLower = otherNorm.toLowerCase(Locale.ROOT);
+                if (otherLower.contains("kg") || otherLower.contains("overload")) continue;
+                String digitsOnly = otherNorm.replaceAll("\\s+", "");
+                if (PHONE_10.matcher(digitsOnly).matches()) continue;
                 BigDecimal bandAmt = matchCurrency(otherNorm);
                 if (bandAmt != null) return bandAmt;
-                String digitsOnly = otherNorm.replaceAll("\\s+", "");
-                if (!PHONE_10.matcher(digitsOnly).matches()) {
+                String cleaned = otherNorm.replaceAll("[^0-9.]", "");
+                if (!cleaned.isEmpty() && cleaned.chars().filter(ch -> ch == '.').count() <= 1) {
                     try {
-                        BigDecimal num = new BigDecimal(otherNorm.replaceAll("[^0-9.]", ""));
+                        BigDecimal num = new BigDecimal(cleaned);
                         if (num.compareTo(BigDecimal.ZERO) > 0 && num.toPlainString().length() <= 6) {
                             return num;
                         }
@@ -316,7 +384,19 @@ public class OcrExtractionService {
         return RegionalTextNormalizer.detectCategoryFromVoice(text);
     }
 
+    private static double clampScore(double score) {
+        if (Double.isNaN(score) || Double.isInfinite(score)) return 0.0;
+        return Math.max(0.0, Math.min(1.0, score));
+    }
+
+    private static String safeNormalizeDigits(String text) {
+        if (text == null) return "";
+        String normalized = RegionalTextNormalizer.normalizeDigitsAcrossIndianScripts(text);
+        return normalized != null ? normalized : text;
+    }
+
     private static String normalizePunctuation(String text) {
+        if (text == null) return "";
         return text
                 .replace('：', ':')
                 .replace('（', '(')
@@ -358,6 +438,16 @@ public class OcrExtractionService {
 
     private static String stripTrailingSlash(String url) {
         return url.endsWith("/") ? url.substring(0, url.length() - 1) : url;
+    }
+
+    public static class OcrSidecarException extends RuntimeException {
+        public OcrSidecarException(String message) {
+            super(message);
+        }
+
+        public OcrSidecarException(String message, Throwable cause) {
+            super(message, cause);
+        }
     }
 
     @Data
